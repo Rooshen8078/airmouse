@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Air Mouse</title>
+<style>
+  :root { --bg:#0f1115; --card:#1a1d24; --text:#e8eaf0; --muted:#8a90a0; --accent:#3b82f6; --ok:#22c55e; --bad:#ef4444; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:system-ui,sans-serif;
+         padding:16px; user-select:none; -webkit-user-select:none; }
+  h1 { font-size:20px; margin:0; }
+  header { display:flex; justify-content:space-between; align-items:center; margin-bottom:14px; }
+  #status { font-size:13px; padding:4px 10px; border-radius:99px; background:var(--card); color:var(--muted); }
+  #status.on { color:var(--ok); }
+  button { font:inherit; color:var(--text); background:var(--card); border:1px solid #2a2f3a;
+           border-radius:14px; padding:14px; width:100%; touch-action:none; }
+  #connect { background:var(--accent); border:none; font-weight:600; margin-bottom:12px; }
+  #pause.active { background:#7c2d12; border-color:#9a3412; }
+  .mbtns { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin:12px 0; }
+  .mbtn { height:120px; font-size:18px; font-weight:600; }
+  .mbtn.down { background:var(--accent); }
+  #scroll { height:90px; border:1px dashed #3a4050; border-radius:14px; display:flex; align-items:center;
+            justify-content:center; color:var(--muted); touch-action:none; margin-bottom:14px; }
+  .card { background:var(--card); border-radius:14px; padding:14px; }
+  .card label { display:flex; align-items:center; justify-content:space-between; gap:10px; margin:8px 0; font-size:14px; }
+  input[type=range] { flex:1; }
+  select { background:var(--bg); color:var(--text); border:1px solid #2a2f3a; border-radius:8px; padding:6px; }
+  #msg { color:var(--muted); font-size:12px; margin-top:10px; min-height:16px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Air Mouse</h1>
+  <span id="status">Not connected</span>
+</header>
+
+<div id="warn" style="display:none;background:#7c2d12;border-radius:12px;padding:12px;margin-bottom:12px;font-size:14px"></div>
+<button id="connect">Connect to ESP32</button>
+<button id="pause">Pause movement</button>
+
+<div class="mbtns">
+  <button class="mbtn" data-bit="1">Left</button>
+  <button class="mbtn" data-bit="2">Right</button>
+</div>
+
+<div id="scroll">Drag here to scroll</div>
+
+<div class="card">
+  <label>Hold style
+    <select id="mode">
+      <option value="remote">Like a remote (top points at screen)</option>
+      <option value="upright">Upright (screen faces you)</option>
+    </select>
+  </label>
+  <label>Speed <input type="range" id="sens" min="4" max="40" value="15"></label>
+  <label>Show all Bluetooth devices (if ESP32 not listed) <input type="checkbox" id="showAll"></label>
+  <label>Invert left/right <input type="checkbox" id="invX"></label>
+  <label>Invert up/down <input type="checkbox" id="invY"></label>
+  <div id="msg"></div>
+</div>
+
+<script>
+const SERVICE = '4fafc201-1fb5-459e-8fcc-c5c9c331914b';
+const CHAR    = 'beb5483e-36e1-4688-b7f5-ea07361b26a8';
+const DEAD_ZONE = 2.5;     // deg/s – ignore tiny hand shake / drift
+const SEND_MS = 20;        // send ~50 times per second
+
+const $ = id => document.getElementById(id);
+let ch = null, sending = false, paused = false, wakeLock = null;
+let accX = 0, accY = 0, accW = 0, buttons = 0, lastSentButtons = 0;
+
+function setStatus(text, ok) {
+  $('status').textContent = text;
+  $('status').classList.toggle('on', !!ok);
+}
+function msg(t) { $('msg').textContent = t; }
+
+// ---------- Compatibility check (works on phone or laptop) ----------
+function showWarn(t) { const w = $('warn'); w.textContent = t; w.style.display = 'block'; }
+(function check() {
+  if (!navigator.bluetooth) {
+    showWarn('This browser cannot use Bluetooth. Open this page in Chrome (Android or laptop). iPhone/Safari is not supported.');
+  } else if (!window.isSecureContext) {
+    showWarn('Page must be opened from an https:// link (or a local file in Chrome). Host it on GitHub Pages or Netlify.');
+  }
+  // Laptops have no gyro: if no motion data arrives, tell the user
+  let got = false;
+  window.addEventListener('devicemotion', e => { if (e.rotationRate && e.rotationRate.alpha !== null) got = true; }, { once: false });
+  setTimeout(() => {
+    if (!got && !$('warn').textContent) showWarn('No gyro detected on this device. The pointer only moves from a phone. A laptop can open this page but cannot send motion.');
+  }, 2500);
+})();
+
+// ---------- Connect ----------
+$('connect').onclick = async () => {
+  if (!navigator.bluetooth) { msg('Web Bluetooth not supported. Use Chrome on Android over https.'); return; }
+  try {
+    if (typeof DeviceMotionEvent !== 'undefined' && DeviceMotionEvent.requestPermission) {
+      await DeviceMotionEvent.requestPermission();
+    }
+    setStatus('Connecting…');
+    const showAll = $('showAll').checked;
+    const dev = await navigator.bluetooth.requestDevice(
+      showAll ? { acceptAllDevices: true, optionalServices: [SERVICE] }
+              : { filters: [{ services: [SERVICE] }, { namePrefix: 'ESP32' }], optionalServices: [SERVICE] });
+    dev.addEventListener('gattserverdisconnected', () => {
+      ch = null; buttons = 0; setStatus('Disconnected'); $('connect').textContent = 'Reconnect';
+    });
+    const server = await dev.gatt.connect();
+    const svc = await server.getPrimaryService(SERVICE);
+    ch = await svc.getCharacteristic(CHAR);
+    accX = accY = accW = 0;
+    setStatus('Connected', true);
+    $('connect').textContent = 'Connected';
+    msg('Point and twist your phone to move the pointer.');
+    keepAwake();
+  } catch (e) {
+    setStatus('Not connected');
+    msg('Error: ' + e.message);
+  }
+};
+
+// ---------- Keep screen on ----------
+async function keepAwake() {
+  try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && ch) keepAwake();
+});
+
+// ---------- Gyro ----------
+window.addEventListener('devicemotion', e => {
+  const r = e.rotationRate;
+  if (!r || !ch || paused) return;
+  const dt = e.interval > 1 ? e.interval / 1000 : (e.interval || 0.016);
+
+  let rx, ry;
+  if ($('mode').value === 'remote') {   // phone flat, top pointing at laptop
+    rx = -(r.alpha || 0);
+    ry = -(r.beta  || 0);
+  } else {                              // phone upright, screen facing you
+    rx = -(r.gamma || 0);
+    ry = -(r.beta  || 0);
+  }
+  if (Math.abs(rx) < DEAD_ZONE) rx = 0;
+  if (Math.abs(ry) < DEAD_ZONE) ry = 0;
+
+  const sens = +$('sens').value;        // pixels per degree
+  accX += rx * dt * sens * ($('invX').checked ? -1 : 1);
+  accY += ry * dt * sens * ($('invY').checked ? -1 : 1);
+});
+
+// ---------- Send loop ----------
+const clamp = v => Math.max(-127, Math.min(127, v));
+setInterval(async () => {
+  if (!ch || sending) return;
+  const dx = clamp(Math.trunc(accX));
+  const dy = clamp(Math.trunc(accY));
+  const dw = clamp(Math.trunc(accW));
+  if (!dx && !dy && !dw && buttons === lastSentButtons) return;
+  accX -= dx; accY -= dy; accW -= dw;
+
+  const packet = new Uint8Array([dx & 255, dy & 255, dw & 255, buttons]);
+  sending = true;
+  try {
+    if (ch.writeValueWithoutResponse) await ch.writeValueWithoutResponse(packet);
+    else await ch.writeValue(packet);
+    lastSentButtons = packet[3];
+  } catch (e) { /* drop this packet, try again next tick */ }
+  sending = false;
+}, SEND_MS);
+
+// ---------- Click buttons (hold = drag) ----------
+document.querySelectorAll('.mbtn').forEach(btn => {
+  const bit = +btn.dataset.bit;
+  const down = e => { e.preventDefault(); buttons |= bit; btn.classList.add('down'); };
+  const up   = e => { e.preventDefault(); buttons &= ~bit; btn.classList.remove('down'); };
+  btn.addEventListener('pointerdown', down);
+  btn.addEventListener('pointerup', up);
+  btn.addEventListener('pointercancel', up);
+  btn.addEventListener('pointerleave', up);
+  btn.addEventListener('contextmenu', e => e.preventDefault());
+});
+
+// ---------- Pause (like lifting a mouse to reposition) ----------
+$('pause').onclick = () => {
+  paused = !paused;
+  accX = accY = 0;
+  $('pause').classList.toggle('active', paused);
+  $('pause').textContent = paused ? 'Paused – tap to resume' : 'Pause movement';
+};
+
+// ---------- Scroll strip ----------
+let lastScrollY = null;
+$('scroll').addEventListener('pointerdown', e => { lastScrollY = e.clientY; $('scroll').setPointerCapture(e.pointerId); });
+$('scroll').addEventListener('pointermove', e => {
+  if (lastScrollY === null) return;
+  accW += (e.clientY - lastScrollY) / 20;
+  lastScrollY = e.clientY;
+});
+['pointerup', 'pointercancel'].forEach(t => $('scroll').addEventListener(t, () => lastScrollY = null));
+</script>
+</body>
+</html>
